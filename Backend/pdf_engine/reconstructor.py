@@ -61,6 +61,12 @@ class ReconstructorPDF:
             numero_pagina = trabajo["bloque"]["pagina"]
             trabajos_por_pagina[numero_pagina].append(trabajo)
 
+        alineaciones = {
+            "izquierda": pymupdf.TEXT_ALIGN_LEFT,
+            "centro": pymupdf.TEXT_ALIGN_CENTER,
+            "derecha": pymupdf.TEXT_ALIGN_RIGHT,
+        }
+
         with pymupdf.open(pdf_original) as documento:
 
             # FASE 1: agregar todas las redacciones por página.
@@ -119,6 +125,11 @@ class ReconstructorPDF:
                     tamaño_minimo,
                 )
 
+                alineacion = alineaciones.get(
+                    bloque.get("alineacion", "indeterminada"),
+                    pymupdf.TEXT_ALIGN_LEFT,
+                )
+
                 resultado = -1
 
                 while True:
@@ -128,7 +139,7 @@ class ReconstructorPDF:
                         fontname="hebo",
                         fontsize=tamaño_fuente,
                         color=(0, 0, 0),
-                        align=pymupdf.TEXT_ALIGN_LEFT,
+                        align=alineacion,
                     )
 
                     if resultado >= 0:
