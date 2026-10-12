@@ -1,6 +1,6 @@
 import pymupdf
 
-PDF_PATH = "test_files/Certificado.pdf"
+PDF_PATH = "test_files/Prueba.pdf"
 
 def analizar_pdf(pdf_path):
     documento= pymupdf.open(pdf_path)
