@@ -33,23 +33,55 @@ class ProcesadorPDF:
 
         # 2. Traducir cada bloque.
         traducciones = []
+        error_traduccion = None
+        intervalo_progreso = max(1, len(bloques) // 100)
 
         for indice, bloque in enumerate(bloques, start=1):
             texto = bloque["texto"]
 
-            print(
-                f"Traduciendo bloque {indice}/{len(bloques)}..."
-            )
+            if (
+                indice == 1
+                or indice % intervalo_progreso == 0
+                or indice == len(bloques)
+            ):
+                print(f"Traduciendo bloque {indice}/{len(bloques)}...")
 
-            traduccion = self.traductor.traducir(texto)
+            try:
+                traduccion = self.traductor.traducir(texto)
+            except Exception as error:
+                error_traduccion = (indice, error)
+                print(
+                    f"Error al traducir el bloque {indice}: "
+                    f"{type(error).__name__}: {error}. "
+                    "Se detiene la traducción."
+                )
+                break
+
             traducciones.append(traduccion)
 
+        if error_traduccion and not traducciones:
+            indice, error = error_traduccion
+            raise RuntimeError(
+                f"Falló la traducción del bloque {indice}; "
+                "no hay traducciones previas para generar un PDF parcial."
+            ) from error
+
         # 3. Reconstruir el PDF con las traducciones.
-        self.reconstructor.reconstruir(
+        reconstruccion_parcial = self.reconstructor.reconstruir(
             pdf_original=pdf_original,
             pdf_salida=pdf_salida,
-            bloques=bloques,
+            bloques=bloques[:len(traducciones)],
             traducciones=traducciones,
         )
 
-        print("Proceso de traducción finalizado.")
+        if error_traduccion:
+            indice, _ = error_traduccion
+            print(
+                f"Se generó un PDF parcial en {pdf_salida}. "
+                f"Se detuvo en el bloque {indice}; "
+                f"traducciones completadas: {len(traducciones)}."
+            )
+        elif reconstruccion_parcial:
+            print("Proceso finalizado con un PDF de reconstrucción parcial.")
+        else:
+            print("Proceso de traducción finalizado.")

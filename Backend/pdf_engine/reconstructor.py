@@ -8,14 +8,76 @@ import pymupdf
 class ReconstructorPDF:
     """Reemplaza bloques de texto de un PDF y guarda una copia."""
 
+    @staticmethod
+    def _redactar_bloques(pagina, trabajos: list[dict]) -> None:
+        for trabajo in trabajos:
+            rect = pymupdf.Rect(trabajo["bloque"]["bbox"])
+            area_borrado = pymupdf.Rect(
+                rect.x0 - 1,
+                rect.y0 - 1,
+                rect.x1 + 1,
+                rect.y1 + 1,
+            )
+            pagina.add_redact_annot(area_borrado, fill=(1, 1, 1))
+
+        pagina.apply_redactions(images=2, graphics=0)
+
+    @staticmethod
+    def _insertar_traduccion(
+        pagina,
+        trabajo: dict,
+        alineaciones: dict,
+        tamaño_minimo: float,
+    ) -> float:
+        bloque = trabajo["bloque"]
+        rect = pymupdf.Rect(bloque["bbox"])
+        area_texto = pymupdf.Rect(
+            rect.x0 - 1,
+            rect.y0 - 1.5,
+            rect.x1 + 1,
+            rect.y1 + 2,
+        )
+
+        tamaños_originales = [
+            span["tamaño"]
+            for span in bloque.get("spans", [])
+            if span.get("tamaño", 0) > 0
+        ]
+        tamaño_fuente = max(
+            max(tamaños_originales, default=11),
+            tamaño_minimo,
+        )
+        alineacion = alineaciones.get(
+            bloque.get("alineacion", "indeterminada"),
+            pymupdf.TEXT_ALIGN_LEFT,
+        )
+
+        while True:
+            resultado = pagina.insert_textbox(
+                area_texto,
+                trabajo["traduccion"],
+                fontname="hebo",
+                fontsize=tamaño_fuente,
+                color=(0, 0, 0),
+                align=alineacion,
+            )
+
+            if resultado >= 0 or tamaño_fuente <= tamaño_minimo:
+                return resultado
+
+            tamaño_fuente = max(
+                tamaño_minimo,
+                round(tamaño_fuente - 0.5, 2),
+            )
+
     def reconstruir(
         self,
         pdf_original: str | Path,
         pdf_salida: str | Path,
         bloques: list[dict],
         traducciones: list[str],
-        tamaño_minimo: float = 7,
-    ) -> None:
+        tamaño_minimo: float = 1,
+    ) -> bool:
         if len(bloques) != len(traducciones):
             raise ValueError(
                 "La cantidad de bloques y traducciones debe coincidir."
@@ -68,112 +130,115 @@ class ReconstructorPDF:
         }
 
         with pymupdf.open(pdf_original) as documento:
+            trabajos_exitosos = []
+            error_insercion = None
 
-            # FASE 1: agregar todas las redacciones por página.
+            # Probar cada página en una copia para no borrar el original
+            # de los bloques que no se puedan insertar.
             for numero_pagina, trabajos_pagina in trabajos_por_pagina.items():
-                pagina = documento[numero_pagina]
-
-                for trabajo in trabajos_pagina:
-                    rect = pymupdf.Rect(
-                        trabajo["bloque"]["bbox"]
+                if not 0 <= numero_pagina < len(documento):
+                    raise ValueError(
+                        f"Número de página fuera de rango: {numero_pagina}."
                     )
 
-                    area_borrado = pymupdf.Rect(
-                        rect.x0 - 1,
-                        rect.y0 - 1,
-                        rect.x1 + 1,
-                        rect.y1 + 1,
+                documento_prueba = pymupdf.open()
+                trabajos_pagina_exitosos = []
+
+                try:
+                    documento_prueba.insert_pdf(
+                        documento,
+                        from_page=numero_pagina,
+                        to_page=numero_pagina,
+                    )
+                    pagina_prueba = documento_prueba[0]
+                    self._redactar_bloques(
+                        pagina_prueba,
+                        trabajos_pagina,
                     )
 
-                    pagina.add_redact_annot(
-                        area_borrado,
-                        fill=(1, 1, 1),
-                    )
+                    for trabajo in trabajos_pagina:
+                        resultado = self._insertar_traduccion(
+                            pagina_prueba,
+                            trabajo,
+                            alineaciones,
+                            tamaño_minimo,
+                        )
 
-            # FASE 2: aplicar las redacciones una sola vez por página.
-            for numero_pagina in trabajos_por_pagina:
-                documento[numero_pagina].apply_redactions(
-                    images=0,
-                    graphics=0,
+                        if resultado < 0:
+                            error_insercion = (
+                                numero_pagina,
+                                "la traducción no cabe ni reduciendo la "
+                                f"fuente a {tamaño_minimo:g} puntos",
+                            )
+                            break
+
+                        trabajos_pagina_exitosos.append(trabajo)
+                except Exception as error:
+                    error_insercion = (
+                        numero_pagina,
+                        f"{type(error).__name__}: {error}",
+                    )
+                finally:
+                    documento_prueba.close()
+
+                if error_insercion:
+                    break
+
+                trabajos_exitosos.extend(trabajos_pagina_exitosos)
+
+            exitosos_por_pagina = defaultdict(list)
+
+            for trabajo in trabajos_exitosos:
+                exitosos_por_pagina[trabajo["bloque"]["pagina"]].append(
+                    trabajo
                 )
 
-            # FASE 3: insertar las traducciones.
-            errores = []
+            # Aplicar únicamente las redacciones cuya traducción pasó la prueba.
+            for numero_pagina, trabajos_pagina in exitosos_por_pagina.items():
+                try:
+                    pagina = documento[numero_pagina]
+                    self._redactar_bloques(pagina, trabajos_pagina)
 
-            for trabajo in trabajos:
-                bloque = trabajo["bloque"]
-                traduccion = trabajo["traduccion"]
+                    for trabajo in trabajos_pagina:
+                        resultado = self._insertar_traduccion(
+                            pagina,
+                            trabajo,
+                            alineaciones,
+                            tamaño_minimo,
+                        )
 
-                pagina = documento[bloque["pagina"]]
-                rect = pymupdf.Rect(bloque["bbox"])
+                        if resultado < 0:
+                            raise RuntimeError(
+                                "La traducción dejó de caber después de "
+                                "superar la validación previa."
+                            )
+                except Exception as error:
+                    error_insercion = (
+                        numero_pagina,
+                        f"{type(error).__name__}: {error}",
+                    )
+                    break
 
-                area_texto = pymupdf.Rect(
-                    rect.x0 - 1,
-                    rect.y0 - 1.5,
-                    rect.x1 + 1,
-                    rect.y1 + 2,
-                )
-
-                tamaños_originales = [
-                    span["tamaño"]
-                    for span in bloque.get("spans", [])
-                    if span.get("tamaño", 0) > 0
+            if error_insercion:
+                numero_pagina_fallida, motivo = error_insercion
+                trabajos_exitosos = [
+                    trabajo
+                    for trabajo in trabajos_exitosos
+                    if trabajo["bloque"]["pagina"] < numero_pagina_fallida
                 ]
 
-                tamaño_fuente = max(
-                    max(tamaños_originales, default=11),
-                    tamaño_minimo,
-                )
-
-                alineacion = alineaciones.get(
-                    bloque.get("alineacion", "indeterminada"),
-                    pymupdf.TEXT_ALIGN_LEFT,
-                )
-
-                resultado = -1
-
-                while True:
-                    resultado = pagina.insert_textbox(
-                        area_texto,
-                        traduccion,
-                        fontname="hebo",
-                        fontsize=tamaño_fuente,
-                        color=(0, 0, 0),
-                        align=alineacion,
+                if numero_pagina_fallida == 0:
+                    raise ValueError(
+                        "Falló la reconstrucción en la primera página; "
+                        f"no hay páginas anteriores para guardar: {motivo}"
                     )
 
-                    if resultado >= 0:
-                        break
-
-                    if tamaño_fuente <= tamaño_minimo:
-                        break
-
-                    tamaño_fuente = max(
-                        tamaño_minimo,
-                        round(tamaño_fuente - 0.5, 2),
-                    )
-
-                if resultado < 0:
-                    errores.append({
-                        "pagina": bloque["pagina"] + 1,
-                        "texto": bloque["texto"][:60],
-                        "traduccion": traduccion[:60],
-                    })
-
-            # Si algo no cabe, no guardar un PDF incompleto.
-            if errores:
-                detalle = "\n".join(
-                    f"- Página {error['pagina']}: "
-                    f"{error['texto']!r} -> "
-                    f"{error['traduccion']!r}"
-                    for error in errores
-                )
-
-                raise ValueError(
-                    "No se pudieron insertar todas las traducciones. "
-                    "No se guardó el PDF de salida:\n"
-                    f"{detalle}"
-                )
+                for numero in range(
+                    len(documento) - 1,
+                    numero_pagina_fallida - 1,
+                    -1,
+                ):
+                    documento.delete_page(numero)
 
             pdf_salida.parent.mkdir(
                 parents=True,
@@ -186,5 +251,19 @@ class ReconstructorPDF:
                 deflate=True,
             )
 
-        print(f"PDF generado correctamente: {pdf_salida}")
-        print(f"Bloques reemplazados: {len(trabajos)}")
+        if error_insercion:
+            print(f"PDF parcial generado: {pdf_salida}")
+        else:
+            print(f"PDF generado correctamente: {pdf_salida}")
+
+        print(f"Bloques reemplazados: {len(trabajos_exitosos)}")
+
+        if error_insercion:
+            print(
+                f"Reconstrucción parcial: falló la página "
+                f"{numero_pagina_fallida + 1} ({motivo}). "
+                f"El PDF contiene las {numero_pagina_fallida} páginas "
+                "anteriores completas."
+            )
+
+        return error_insercion is not None
