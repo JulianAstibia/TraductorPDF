@@ -1,8 +1,7 @@
 # Traductor de PDF
 
 Herramientas locales de línea de comandos para traducir PDF del inglés al
-español, extraer rangos de páginas y unir varios PDF. No necesita Django, un
-frontend ni un servidor.
+español, extraer rangos de páginas y unir varios PDF.
 
 ## Preparación en Windows
 
