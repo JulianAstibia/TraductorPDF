@@ -48,7 +48,38 @@ class ProcesadorParcialTests(unittest.TestCase):
 
 
 class ReconstructorParcialTests(unittest.TestCase):
-    def test_guarda_paginas_anteriores_y_conserva_las_imagenes(self):
+    def test_reduce_la_fuente_hasta_tres_decimas_de_punto(self):
+        documento = pymupdf.open()
+        pagina = documento.new_page(width=100, height=100)
+        trabajo = {
+            "bloque": {
+                "bbox": (10, 10, 12, 12),
+                "spans": [{"tamaño": 2}],
+                "alineacion": "izquierda",
+            },
+            "traduccion": "W" * 60,
+        }
+
+        resultado = ReconstructorPDF._insertar_traduccion(
+            pagina,
+            trabajo,
+            {"izquierda": pymupdf.TEXT_ALIGN_LEFT},
+            tamaño_minimo=0.3,
+        )
+        tamaños = [
+            span["size"]
+            for bloque in pagina.get_text("dict")["blocks"]
+            if "lines" in bloque
+            for linea in bloque["lines"]
+            for span in linea["spans"]
+        ]
+        documento.close()
+
+        self.assertGreaterEqual(resultado, 0)
+        self.assertTrue(tamaños)
+        self.assertAlmostEqual(min(tamaños), 0.3, places=2)
+
+    def test_conserva_imagenes_y_fondo_al_reemplazar_texto(self):
         with tempfile.TemporaryDirectory() as directorio:
             pdf_original = Path(directorio) / "original.pdf"
             pdf_salida = Path(directorio) / "salida.pdf"
@@ -74,6 +105,12 @@ class ReconstructorParcialTests(unittest.TestCase):
                 "TEXTO_PRIMERO",
                 fontsize=12,
             )
+            paginas[1].draw_rect(
+                pymupdf.Rect(0, 0, 400, 300),
+                color=None,
+                fill=(0, 0, 1),
+                overlay=False,
+            )
             paginas[1].insert_text(
                 (20, 40),
                 "TEXTO_SEGUNDO",
@@ -83,6 +120,11 @@ class ReconstructorParcialTests(unittest.TestCase):
             paginas[3].insert_text(
                 (20, 40),
                 "TEXTO_FALLIDO",
+                fontsize=12,
+            )
+            paginas[3].insert_text(
+                (20, 80),
+                "TEXTO_DESPUES",
                 fontsize=12,
             )
             paginas[4].insert_text(
@@ -97,6 +139,7 @@ class ReconstructorParcialTests(unittest.TestCase):
                     (paginas[0], "TEXTO_PRIMERO"),
                     (paginas[1], "TEXTO_SEGUNDO"),
                     (paginas[3], "TEXTO_FALLIDO"),
+                    (paginas[3], "TEXTO_DESPUES"),
                     (paginas[4], "TEXTO_POSTERIOR"),
                 )
             ]
@@ -112,10 +155,36 @@ class ReconstructorParcialTests(unittest.TestCase):
                     pagina=2,
                 ),
                 self._bloque("TEXTO_FALLIDO", cajas[2], pagina=3),
-                self._bloque("TEXTO_POSTERIOR", cajas[3], pagina=4),
+                self._bloque("TEXTO_DESPUES", cajas[3], pagina=3),
+                self._bloque("TEXTO_POSTERIOR", cajas[4], pagina=4),
             ]
 
-            with contextlib.redirect_stdout(io.StringIO()):
+            insertar_original = ReconstructorPDF._insertar_traduccion
+
+            def insertar_con_bloque_que_no_cabe(
+                pagina,
+                trabajo,
+                alineaciones,
+                tamaño_minimo,
+            ):
+                if trabajo["traduccion"].startswith("X"):
+                    return -1
+                return insertar_original(
+                    pagina,
+                    trabajo,
+                    alineaciones,
+                    tamaño_minimo,
+                )
+
+            salida_consola = io.StringIO()
+            with (
+                contextlib.redirect_stdout(salida_consola),
+                patch.object(
+                    ReconstructorPDF,
+                    "_insertar_traduccion",
+                    new=staticmethod(insertar_con_bloque_que_no_cabe),
+                ),
+            ):
                 reconstruccion_parcial = ReconstructorPDF().reconstruir(
                     pdf_original,
                     pdf_salida,
@@ -125,14 +194,19 @@ class ReconstructorParcialTests(unittest.TestCase):
                         "SEGUNDO",
                         "UNA TRADUCCION QUE DEBE REDUCIRSE",
                         "X" * 10000,
-                        "NO DEBE APARECER",
+                        "CONTINUAR",
+                        "ULTIMO",
                     ],
                 )
 
-            self.assertTrue(reconstruccion_parcial)
+            self.assertFalse(reconstruccion_parcial)
+            self.assertIn(
+                "se conservó el texto original",
+                salida_consola.getvalue(),
+            )
 
             with pymupdf.open(pdf_salida) as resultado:
-                self.assertEqual(len(resultado), 3)
+                self.assertEqual(len(resultado), 5)
                 textos_finales = [
                     " ".join(pagina.get_text().split())
                     for pagina in resultado
@@ -146,10 +220,14 @@ class ReconstructorParcialTests(unittest.TestCase):
                 ]
                 imagenes_primera_pagina = resultado[0].get_images()
                 pixmap_primera_pagina = resultado[0].get_pixmap()
-                pixel_imagen_borrada = pixmap_primera_pagina.pixel(80, 30)
+                pixel_imagen_bajo_texto = pixmap_primera_pagina.pixel(80, 30)
                 pixel_imagen_preservada = pixmap_primera_pagina.pixel(
                     150,
                     30,
+                )
+                pixel_fondo_vectorial = resultado[1].get_pixmap().pixel(
+                    300,
+                    200,
                 )
 
             self.assertIn("BIEN", textos_finales[0])
@@ -160,13 +238,21 @@ class ReconstructorParcialTests(unittest.TestCase):
                 textos_finales[2],
             )
             self.assertLess(max(tamaños_pagina_tres), 7)
+            self.assertIn("TEXTO_FALLIDO", textos_finales[3])
+            self.assertIn("CONTINUAR", textos_finales[3])
+            self.assertNotIn("TEXTO_DESPUES", textos_finales[3])
+            self.assertIn("ULTIMO", textos_finales[4])
+            self.assertNotIn("TEXTO_POSTERIOR", textos_finales[4])
             self.assertTrue(imagenes_primera_pagina)
-            self.assertGreater(pixel_imagen_borrada[0], 240)
-            self.assertGreater(pixel_imagen_borrada[1], 240)
-            self.assertGreater(pixel_imagen_borrada[2], 240)
+            self.assertGreater(pixel_imagen_bajo_texto[0], 200)
+            self.assertLess(pixel_imagen_bajo_texto[1], 30)
+            self.assertLess(pixel_imagen_bajo_texto[2], 30)
             self.assertGreater(pixel_imagen_preservada[0], 200)
             self.assertLess(pixel_imagen_preservada[1], 30)
             self.assertLess(pixel_imagen_preservada[2], 30)
+            self.assertLess(pixel_fondo_vectorial[0], 30)
+            self.assertLess(pixel_fondo_vectorial[1], 30)
+            self.assertGreater(pixel_fondo_vectorial[2], 240)
 
     @staticmethod
     def _bloque(texto, bbox, pagina):

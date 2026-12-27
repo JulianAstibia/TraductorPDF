@@ -10,6 +10,13 @@ class ReconstructorPDF:
 
     @staticmethod
     def _redactar_bloques(pagina, trabajos: list[dict]) -> None:
+        regiones_imagen = []
+        for trabajo in trabajos:
+            bloque = trabajo["bloque"]
+            regiones = bloque.get("regiones_imagen")
+            if bloque.get("texto_en_imagen") or regiones:
+                regiones_imagen.extend(regiones or [bloque["bbox"]])
+
         for trabajo in trabajos:
             rect = pymupdf.Rect(trabajo["bloque"]["bbox"])
             area_borrado = pymupdf.Rect(
@@ -18,9 +25,228 @@ class ReconstructorPDF:
                 rect.x1 + 1,
                 rect.y1 + 1,
             )
-            pagina.add_redact_annot(area_borrado, fill=(1, 1, 1))
+            pagina.add_redact_annot(area_borrado, fill=None)
 
-        pagina.apply_redactions(images=2, graphics=0)
+        pagina.apply_redactions(images=0, graphics=0)
+
+        if regiones_imagen:
+            ReconstructorPDF._reconstruir_fondo_imagen(
+                pagina,
+                regiones_imagen,
+            )
+
+    @staticmethod
+    def _reconstruir_fondo_imagen(
+        pagina,
+        regiones: list[tuple],
+    ) -> None:
+        import cv2
+        import numpy as np
+
+        escala = 3.0
+        pixmap = pagina.get_pixmap(
+            matrix=pymupdf.Matrix(escala, escala),
+            alpha=False,
+        )
+        imagen_rgb = np.frombuffer(
+            pixmap.samples,
+            dtype=np.uint8,
+        ).reshape(pixmap.height, pixmap.width, pixmap.n)
+        imagen_gris = cv2.cvtColor(imagen_rgb, cv2.COLOR_RGB2GRAY)
+        mascara_total = np.zeros(
+            (pixmap.height, pixmap.width),
+            dtype=np.uint8,
+        )
+        escala_x = pixmap.width / pagina.rect.width
+        escala_y = pixmap.height / pagina.rect.height
+
+        for bbox in regiones:
+            rect = pymupdf.Rect(bbox)
+            relleno_x = max(1.5, min(rect.height * 0.12, 3.0))
+            relleno_y = max(1.5, min(rect.height * 0.18, 3.0))
+            margen = max(5.0, relleno_y + 3.0)
+            x0 = max(
+                0,
+                int((rect.x0 - pagina.rect.x0 - margen) * escala_x),
+            )
+            y0 = max(
+                0,
+                int((rect.y0 - pagina.rect.y0 - margen) * escala_y),
+            )
+            x1 = min(
+                pixmap.width,
+                int((rect.x1 - pagina.rect.x0 + margen) * escala_x) + 1,
+            )
+            y1 = min(
+                pixmap.height,
+                int((rect.y1 - pagina.rect.y0 + margen) * escala_y) + 1,
+            )
+            recorte = imagen_gris[y0:y1, x0:x1]
+            if recorte.size == 0:
+                continue
+
+            alto_recorte, ancho_recorte = recorte.shape
+            lado_kernel = min(
+                31,
+                max(7, int(rect.height * escala_y * 0.7) | 1),
+            )
+            lado_maximo = min(alto_recorte, ancho_recorte)
+            if lado_maximo % 2 == 0:
+                lado_maximo -= 1
+            lado_kernel = min(lado_kernel, lado_maximo)
+            if lado_kernel < 3:
+                continue
+
+            fondo_local = cv2.medianBlur(recorte, lado_kernel)
+            borde = np.concatenate((
+                recorte[0, :],
+                recorte[-1, :],
+                recorte[:, 0],
+                recorte[:, -1],
+            ))
+            fondo_borde = float(np.median(borde))
+            ruido_borde = float(np.median(np.abs(borde - fondo_borde)))
+            umbral = max(35.0, min(90.0, ruido_borde * 2.5))
+            diferencia_borde = cv2.absdiff(
+                recorte,
+                np.full_like(recorte, round(fondo_borde)),
+            )
+            diferencia_local = cv2.absdiff(recorte, fondo_local)
+            mascara = cv2.bitwise_or(
+                cv2.threshold(
+                    diferencia_borde,
+                    umbral,
+                    255,
+                    cv2.THRESH_BINARY,
+                )[1],
+                cv2.threshold(
+                    diferencia_local,
+                    max(28.0, umbral * 0.75),
+                    255,
+                    cv2.THRESH_BINARY,
+                )[1],
+            )
+
+            texto_x0 = max(
+                0,
+                int(
+                    (rect.x0 - pagina.rect.x0 - relleno_x) * escala_x
+                ) - x0 - 1,
+            )
+            texto_y0 = max(
+                0,
+                int(
+                    (rect.y0 - pagina.rect.y0 - relleno_y) * escala_y
+                ) - y0 - 1,
+            )
+            texto_x1 = min(
+                ancho_recorte,
+                int(
+                    (rect.x1 - pagina.rect.x0 + relleno_x) * escala_x
+                ) - x0 + 2,
+            )
+            texto_y1 = min(
+                alto_recorte,
+                int(
+                    (rect.y1 - pagina.rect.y0 + relleno_y) * escala_y
+                ) - y0 + 2,
+            )
+            region_texto = np.zeros_like(recorte)
+            region_texto[texto_y0:texto_y1, texto_x0:texto_x1] = 255
+            mascara = cv2.bitwise_and(mascara, region_texto)
+            mascara = cv2.dilate(
+                mascara,
+                np.ones((5, 5), dtype=np.uint8),
+                iterations=1,
+            )
+            mascara = cv2.bitwise_and(mascara, region_texto)
+            mascara_total[y0:y1, x0:x1] = cv2.bitwise_or(
+                mascara_total[y0:y1, x0:x1],
+                mascara,
+            )
+
+        if cv2.countNonZero(mascara_total) == 0:
+            return
+
+        imagen_restaurada = cv2.inpaint(
+            imagen_rgb,
+            mascara_total,
+            5,
+            cv2.INPAINT_TELEA,
+        )
+
+        imagen_bgr = cv2.cvtColor(
+            imagen_restaurada,
+            cv2.COLOR_RGB2BGR,
+        )
+        codificado, datos_png = cv2.imencode(".png", imagen_bgr)
+        if not codificado:
+            raise RuntimeError("No se pudo reconstruir el fondo del texto OCR.")
+
+        pagina.insert_image(
+            pagina.rect,
+            stream=datos_png.tobytes(),
+            keep_proportion=False,
+            overlay=True,
+        )
+
+    @staticmethod
+    def _estilo_traduccion(
+        bloque: dict,
+    ) -> tuple[str, tuple[float, float, float]]:
+        span = max(
+            bloque.get("spans", []),
+            key=lambda elemento: elemento.get("tamaño", 0),
+            default={},
+        )
+        fuente = span.get("fuente", "Helvetica").casefold()
+        flags = int(span.get("flags", 0))
+        negrita = bool(flags & 16) or "bold" in fuente
+        cursiva = bool(flags & 2) or "italic" in fuente or "oblique" in fuente
+        monoespaciada = bool(flags & 8) or any(
+            nombre in fuente for nombre in ("mono", "courier", "typewriter")
+        )
+        serifada = bool(flags & 4) or any(
+            nombre in fuente for nombre in ("times", "serif", "roman")
+        )
+
+        fuentes = {
+            "co": {
+                (False, False): "cour",
+                (True, False): "cobo",
+                (False, True): "coit",
+                (True, True): "cobi",
+            },
+            "ti": {
+                (False, False): "tiro",
+                (True, False): "tibo",
+                (False, True): "tiit",
+                (True, True): "tibi",
+            },
+            "he": {
+                (False, False): "helv",
+                (True, False): "hebo",
+                (False, True): "heit",
+                (True, True): "hebi",
+            },
+        }
+        familia = (
+            "co" if monoespaciada else
+            "ti" if serifada else
+            "he"
+        )
+        fuente_pdf = fuentes[familia][(negrita, cursiva)]
+        color = span.get("color", 0)
+        if isinstance(color, (tuple, list)):
+            color_rgb = tuple(float(canal) for canal in color)
+        else:
+            color_rgb = (
+                ((int(color) >> 16) & 255) / 255,
+                ((int(color) >> 8) & 255) / 255,
+                (int(color) & 255) / 255,
+            )
+
+        return fuente_pdf, color_rgb
 
     @staticmethod
     def _insertar_traduccion(
@@ -47,6 +273,7 @@ class ReconstructorPDF:
             max(tamaños_originales, default=11),
             tamaño_minimo,
         )
+        fuente, color = ReconstructorPDF._estilo_traduccion(bloque)
         alineacion = alineaciones.get(
             bloque.get("alineacion", "indeterminada"),
             pymupdf.TEXT_ALIGN_LEFT,
@@ -56,9 +283,9 @@ class ReconstructorPDF:
             resultado = pagina.insert_textbox(
                 area_texto,
                 trabajo["traduccion"],
-                fontname="hebo",
+                fontname=fuente,
                 fontsize=tamaño_fuente,
-                color=(0, 0, 0),
+                color=color,
                 align=alineacion,
             )
 
@@ -76,7 +303,7 @@ class ReconstructorPDF:
         pdf_salida: str | Path,
         bloques: list[dict],
         traducciones: list[str],
-        tamaño_minimo: float = 1,
+        tamaño_minimo: float = 0.3,
     ) -> bool:
         if len(bloques) != len(traducciones):
             raise ValueError(
@@ -103,7 +330,14 @@ class ReconstructorPDF:
             if not traduccion or not traduccion.strip():
                 continue
 
-            if traduccion.strip() == texto_original.strip():
+            tiene_imagen = (
+                bloque.get("texto_en_imagen")
+                or bloque.get("regiones_imagen")
+            )
+            if (
+                traduccion.strip() == texto_original.strip()
+                and not tiene_imagen
+            ):
                 continue
 
             trabajos.append({
@@ -131,6 +365,7 @@ class ReconstructorPDF:
 
         with pymupdf.open(pdf_original) as documento:
             trabajos_exitosos = []
+            trabajos_sin_caber = []
             error_insercion = None
 
             # Probar cada página en una copia para no borrar el original
@@ -165,12 +400,8 @@ class ReconstructorPDF:
                         )
 
                         if resultado < 0:
-                            error_insercion = (
-                                numero_pagina,
-                                "la traducción no cabe ni reduciendo la "
-                                f"fuente a {tamaño_minimo:g} puntos",
-                            )
-                            break
+                            trabajos_sin_caber.append(trabajo)
+                            continue
 
                         trabajos_pagina_exitosos.append(trabajo)
                 except Exception as error:
@@ -257,6 +488,15 @@ class ReconstructorPDF:
             print(f"PDF generado correctamente: {pdf_salida}")
 
         print(f"Bloques reemplazados: {len(trabajos_exitosos)}")
+
+        for trabajo in trabajos_sin_caber:
+            pagina = trabajo["bloque"]["pagina"] + 1
+            texto = " ".join(trabajo["bloque"]["texto"].split())[:80]
+            print(
+                f"Advertencia: la traducción no cabe en la página {pagina} "
+                f"ni a {tamaño_minimo:g} puntos; se conservó el texto "
+                f"original de ese bloque: {texto!r}"
+            )
 
         if error_insercion:
             print(

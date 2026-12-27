@@ -7,6 +7,7 @@ class Traductor:
     """Traduce textos del inglés al español mediante OPUS-MT."""
 
     MODEL_NAME = "Helsinki-NLP/opus-mt-en-es"
+    MODEL_REVISION = "fdaddf76f50fcc1583ba42f95965862a7ab30f97"
 
     def __init__(self):
         dispositivo = "cuda" if torch.cuda.is_available() else "cpu"
@@ -14,11 +15,14 @@ class Traductor:
         self.device = torch.device(dispositivo)
 
         self.tokenizer = AutoTokenizer.from_pretrained(
-            self.MODEL_NAME
+            self.MODEL_NAME,
+            revision=self.MODEL_REVISION,
         )
 
         self.model = AutoModelForSeq2SeqLM.from_pretrained(
-            self.MODEL_NAME
+            self.MODEL_NAME,
+            revision=self.MODEL_REVISION,
+            use_safetensors=True,
         )
 
         self.model.to(self.device)
@@ -30,6 +34,19 @@ class Traductor:
         if not texto or not texto.strip():
             return texto
 
+        traduccion = self._traducir_fragmento(texto)
+
+        if (
+            any(caracter.isalpha() for caracter in texto)
+            and traduccion.strip().casefold() == texto.strip().casefold()
+        ):
+            alternativa = self._traducir_fragmento(texto.lower()).strip()
+            if alternativa.casefold() != texto.strip().casefold():
+                return alternativa.upper() if texto.isupper() else alternativa
+
+        return traduccion
+
+    def _traducir_fragmento(self, texto: str) -> str:
         entradas = self.tokenizer(
             texto,
             return_tensors="pt",

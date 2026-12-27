@@ -33,6 +33,7 @@ class ProcesadorPDF:
 
         # 2. Traducir cada bloque.
         traducciones = []
+        bloques_sin_cambio = []
         error_traduccion = None
         intervalo_progreso = max(1, len(bloques) // 100)
 
@@ -58,6 +59,17 @@ class ProcesadorPDF:
                 break
 
             traducciones.append(traduccion)
+            if (
+                any(caracter.isalpha() for caracter in texto)
+                and (
+                    not traduccion.strip()
+                    or traduccion.strip().casefold()
+                    == texto.strip().casefold()
+                )
+            ):
+                bloques_sin_cambio.append(
+                    (indice, bloque["pagina"] + 1)
+                )
 
         if error_traduccion and not traducciones:
             indice, error = error_traduccion
@@ -85,3 +97,13 @@ class ProcesadorPDF:
             print("Proceso finalizado con un PDF de reconstrucción parcial.")
         else:
             print("Proceso de traducción finalizado.")
+
+        if bloques_sin_cambio:
+            paginas_sin_cambio = sorted({
+                pagina for _, pagina in bloques_sin_cambio
+            })
+            paginas = ", ".join(map(str, paginas_sin_cambio))
+            print(
+                f"El modelo dejó {len(bloques_sin_cambio)} bloques "
+                f"con texto alfabético sin cambio (páginas {paginas})."
+            )

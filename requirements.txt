@@ -1,0 +1,9 @@
+pymupdf
+numpy
+opencv-python-headless
+rapidocr
+sacremoses
+safetensors
+sentencepiece
+torch
+transformers
